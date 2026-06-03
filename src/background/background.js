@@ -1,15 +1,92 @@
-// log some info
-browser.runtime.getPlatformInfo().then(async platformInfo => {
-  const browserInfo = browser.runtime.getBrowserInfo ? await browser.runtime.getBrowserInfo() : "Can't get browser info"
-  console.info(platformInfo, browserInfo);
-});
+const isOffscreenDocument = typeof document !== 'undefined'
+  && location.pathname.endsWith('/background/offscreen.html');
 
-// add notification listener for foreground page messages
-browser.runtime.onMessage.addListener(notify);
-// create context menus
-createMenus()
+if (!isOffscreenDocument) {
+  // log some info
+  browser.runtime.getPlatformInfo().then(async platformInfo => {
+    const browserInfo = browser.runtime.getBrowserInfo ? await browser.runtime.getBrowserInfo() : "Can't get browser info"
+    console.info(platformInfo, browserInfo);
+  });
+
+  // add notification listener for foreground page messages
+  browser.runtime.onMessage.addListener((message, sender) => {
+    if (!message || (message.type !== 'clip' && message.type !== 'download')) {
+      return false;
+    }
+    return notify(message, sender);
+  });
+  // create context menus
+  createMenus()
+}
 
 TurndownService.prototype.defaultEscape = TurndownService.prototype.escape;
+
+const offscreenDocumentPath = 'background/offscreen.html';
+let creatingOffscreenDocument = null;
+
+async function hasOffscreenDocument() {
+  const offscreenUrl = browser.runtime.getURL(offscreenDocumentPath);
+
+  if (chrome.runtime.getContexts) {
+    const contexts = await chrome.runtime.getContexts({
+      contextTypes: ['OFFSCREEN_DOCUMENT'],
+      documentUrls: [offscreenUrl]
+    });
+    return contexts.length > 0;
+  }
+
+  if (typeof clients !== 'undefined' && clients.matchAll) {
+    const matchedClients = await clients.matchAll();
+    return matchedClients.some(client => client.url === offscreenUrl);
+  }
+
+  return false;
+}
+
+async function ensureOffscreenDocument() {
+  if (typeof DOMParser !== 'undefined') {
+    return;
+  }
+
+  if (!chrome.offscreen || !chrome.offscreen.createDocument) {
+    throw new Error('DOMParser is unavailable and offscreen documents are not supported in this browser');
+  }
+
+  if (await hasOffscreenDocument()) {
+    return;
+  }
+
+  if (!creatingOffscreenDocument) {
+    creatingOffscreenDocument = chrome.offscreen.createDocument({
+      url: offscreenDocumentPath,
+      reasons: [chrome.offscreen.Reason?.DOM_PARSER || 'DOM_PARSER'],
+      justification: 'Parse clipped page HTML and convert it to Markdown'
+    }).finally(() => {
+      creatingOffscreenDocument = null;
+    });
+  }
+
+  await creatingOffscreenDocument;
+}
+
+async function runOffscreenTask(task, payload) {
+  await ensureOffscreenDocument();
+
+  const response = await browser.runtime.sendMessage({
+    type: 'offscreen.task',
+    task: task,
+    payload: payload
+  });
+
+  if (!response) {
+    throw new Error('Offscreen document did not respond');
+  }
+  if (!response.ok) {
+    throw new Error(response.error || 'Offscreen task failed');
+  }
+
+  return response.result;
+}
 
 // function to convert the article content to markdown using Turndown
 function turndown(content, options, article) {
@@ -195,14 +272,28 @@ function turndown(content, options, article) {
     }
   });
 
+  console.log('[background] Running Turndown conversion...');
   let markdown = options.frontmatter + turndownService.turndown(content)
       + options.backmatter;
+  console.log('[background] Turndown conversion done, markdown length=' + markdown.length);
 
   // strip out non-printing special characters which CodeMirror displays as a red dot
   // see: https://codemirror.net/doc/manual.html#option_specialChars
   markdown = markdown.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028\u2029\ufeff\ufff9-\ufffc]/g, '');
   
   return { markdown: markdown, imageList: imageList };
+}
+
+async function turndownContent(content, options, article) {
+  if (typeof DOMParser === 'undefined' || typeof document === 'undefined') {
+    return runOffscreenTask('turndownContent', {
+      content: content,
+      options: options,
+      article: article
+    });
+  }
+
+  return turndown(content, options, article);
 }
 
 function cleanAttribute(attribute) {
@@ -318,10 +409,19 @@ function textReplace(string, article, disallowedChars = null) {
 
 // function to convert an article info object into markdown
 async function convertArticleToMarkdown(article, downloadImages = null) {
+  console.log('[background] convertArticleToMarkdown start, article keys:', Object.keys(article));
+  if (typeof DOMParser === 'undefined' || typeof document === 'undefined') {
+    return runOffscreenTask('convertArticleToMarkdown', {
+      article: article,
+      downloadImages: downloadImages
+    });
+  }
+
   const options = await getOptions();
   if (downloadImages != null) {
     options.downloadImages = downloadImages;
   }
+  console.log('[background] Options loaded, includeTemplate=' + options.includeTemplate + ', downloadImages=' + options.downloadImages);
 
   // substitute front and backmatter templates if necessary
   if (options.includeTemplate) {
@@ -374,15 +474,13 @@ async function preDownloadImages(imageList, markdown) {
   // proper file extension to put into the markdown.
   // so... here we are waiting for all the downloads and replacements to complete
   await Promise.all(Object.entries(imageList).map(([src, filename]) => new Promise((resolve, reject) => {
-        // we're doing an xhr so we can get it as a blob and determine filetype
-        // before the final save
-        const xhr = new XMLHttpRequest();
-        xhr.open('GET', src);
-        xhr.responseType = "blob";
-        xhr.onload = async function () {
-          // here's the returned blob
-          const blob = xhr.response;
-
+        // download the image using fetch (XHR is not available in Service Workers)
+        fetch(src)
+          .then(response => {
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return response.blob();
+          })
+          .then(async (blob) => {
           if (options.imageStyle == 'base64') {
             var reader = new FileReader();
             reader.onloadend = function () {
@@ -418,11 +516,10 @@ async function preDownloadImages(imageList, markdown) {
             // (the file might not be saved yet, but the blob is and replacements are complete)
             resolve();
           }
-        };
-        xhr.onerror = function () {
+        })
+        .catch(err => {
           reject('A network error occurred attempting to download ' + src);
-        };
-        xhr.send();
+        });
   })));
 
   return { imageList: newImageList, markdown: markdown };
@@ -485,7 +582,7 @@ async function downloadMarkdown(markdown, title, tabId, imageList = {}, mdClipsF
   //     if (options.obsidianVault) uri += `&vault=${encodeURIComponent(options.obsidianVault)}`;
   //     uri += `&content=${encodeURIComponent(markdown)}`;
   //     let code = `window.location='${uri}'`;
-  //     await browser.tabs.executeScript(tabId, {code: code});
+  //     await compatExecuteScript(tabId, {code: code});
   //   }
   //   catch (error) {
   //     // This could happen if the extension is not allowed to run code in
@@ -499,8 +596,10 @@ async function downloadMarkdown(markdown, title, tabId, imageList = {}, mdClipsF
     try {
       await ensureScripts(tabId);
       const filename = mdClipsFolder + generateValidFileName(title, options.disallowedChars) + ".md";
-      const code = `downloadMarkdown("${filename}","${base64EncodeUnicode(markdown)}");`
-      await browser.tabs.executeScript(tabId, {code: code});
+      await compatExecuteScript(tabId, {
+        func: (filename, markdown) => downloadMarkdown(filename, markdown),
+        args: [filename, base64EncodeUnicode(markdown)]
+      });
     }
     catch (error) {
       // This could happen if the extension is not allowed to run code in
@@ -534,29 +633,46 @@ function base64EncodeUnicode(str) {
 
 //function that handles messages from the injected script into the site
 async function notify(message) {
+  console.log('[background] notify received message type=' + message.type);
   const options = await this.getOptions();
   // message for initial clipping of the dom
   if (message.type == "clip") {
-    // get the article info from the passed in dom
-    const article = await getArticleFromDom(message.dom);
+    try {
+      console.log('[background] Processing clip, dom length=' + (message.dom ? message.dom.length : 0));
+      if (!message.dom) {
+        throw new Error('Clip message did not include page DOM');
+      }
 
-    // if selection info was passed in (and we're to clip the selection)
-    // replace the article content
-    if (message.selection && message.clipSelection) {
-      article.content = message.selection;
+      // get the article info from the passed in dom
+      const article = await getArticleFromDom(message.dom);
+      console.log('[background] getArticleFromDom returned, title=' + article?.title + ', content length=' + (article?.content ? article.content.length : 0));
+
+      // if selection info was passed in (and we're to clip the selection)
+      // replace the article content
+      if (message.selection && message.clipSelection) {
+        article.content = message.selection;
+      }
+
+      // convert the article to markdown
+      console.log('[background] Calling convertArticleToMarkdown...');
+      const { markdown, imageList } = await convertArticleToMarkdown(article);
+      console.log('[background] convertArticleToMarkdown returned, markdown length=' + (markdown ? markdown.length : 0) + ', imageList entries=' + Object.keys(imageList).length);
+
+      // format the title
+      article.title = await formatTitle(article);
+      console.log('[background] Formatted title=' + article.title);
+
+      // format the mdClipsFolder
+      const mdClipsFolder = await formatMdClipsFolder(article);
+
+      // display the data in the popup
+      console.log('[background] Sending display.md to popup...');
+      await browser.runtime.sendMessage({ type: "display.md", markdown: markdown, article: article, imageList: imageList, mdClipsFolder: mdClipsFolder});
+      console.log('[background] display.md sent to popup');
+    } catch (error) {
+      console.error('[background] Failed to process clip:', error);
+      await browser.runtime.sendMessage({ type: "display.error", error: String(error?.message || error) });
     }
-    
-    // convert the article to markdown
-    const { markdown, imageList } = await convertArticleToMarkdown(article);
-
-    // format the title
-    article.title = await formatTitle(article);
-
-    // format the mdClipsFolder
-    const mdClipsFolder = await formatMdClipsFolder(article);
-
-    // display the data in the popup
-    await browser.runtime.sendMessage({ type: "display.md", markdown: markdown, article: article, imageList: imageList, mdClipsFolder: mdClipsFolder});
   }
   // message for triggering download
   else if (message.type == "download") {
@@ -564,65 +680,67 @@ async function notify(message) {
   }
 }
 
-browser.commands.onCommand.addListener(function (command) {
-  const tab = browser.tabs.getCurrent()
-  if (command == "download_tab_as_markdown") {
-    const info = { menuItemId: "download-markdown-all" };
-    downloadMarkdownFromContext(info, tab);
-  }
-  else if (command == "copy_tab_as_markdown") {
-    const info = { menuItemId: "copy-markdown-all" };
-    copyMarkdownFromContext(info, tab);
-  }
-  else if (command == "copy_selection_as_markdown") {
-    const info = { menuItemId: "copy-markdown-selection" };
-    copyMarkdownFromContext(info, tab);
-  }
-  else if (command == "copy_tab_as_markdown_link") {
-    copyTabAsMarkdownLink(tab);
-  }
-  else if (command == "copy_selected_tab_as_markdown_link") {
-    copySelectedTabAsMarkdownLink(tab);
-  }
-  else if (command == "copy_selection_to_obsidian") {
-    const info = { menuItemId: "copy-markdown-obsidian" };
-    copyMarkdownFromContext(info, tab);
-  }
-  else if (command == "copy_tab_to_obsidian") {
-    const info = { menuItemId: "copy-markdown-obsall" };
-    copyMarkdownFromContext(info, tab);
-  }
-});
+if (!isOffscreenDocument) {
+  browser.commands.onCommand.addListener(function (command) {
+    const tab = browser.tabs.getCurrent()
+    if (command == "download_tab_as_markdown") {
+      const info = { menuItemId: "download-markdown-all" };
+      downloadMarkdownFromContext(info, tab);
+    }
+    else if (command == "copy_tab_as_markdown") {
+      const info = { menuItemId: "copy-markdown-all" };
+      copyMarkdownFromContext(info, tab);
+    }
+    else if (command == "copy_selection_as_markdown") {
+      const info = { menuItemId: "copy-markdown-selection" };
+      copyMarkdownFromContext(info, tab);
+    }
+    else if (command == "copy_tab_as_markdown_link") {
+      copyTabAsMarkdownLink(tab);
+    }
+    else if (command == "copy_selected_tab_as_markdown_link") {
+      copySelectedTabAsMarkdownLink(tab);
+    }
+    else if (command == "copy_selection_to_obsidian") {
+      const info = { menuItemId: "copy-markdown-obsidian" };
+      copyMarkdownFromContext(info, tab);
+    }
+    else if (command == "copy_tab_to_obsidian") {
+      const info = { menuItemId: "copy-markdown-obsall" };
+      copyMarkdownFromContext(info, tab);
+    }
+  });
 
-// click handler for the context menus
-browser.contextMenus.onClicked.addListener(function (info, tab) {
-  // one of the copy to clipboard commands
-  if (info.menuItemId.startsWith("copy-markdown")) {
-    copyMarkdownFromContext(info, tab);
-  }
-  else if (info.menuItemId == "download-markdown-alltabs" || info.menuItemId == "tab-download-markdown-alltabs") {
-    downloadMarkdownForAllTabs(info);
-  }
-  // one of the download commands
-  else if (info.menuItemId.startsWith("download-markdown")) {
-    downloadMarkdownFromContext(info, tab);
-  }
-  // copy tab as markdown link
-  else if (info.menuItemId.startsWith("copy-tab-as-markdown-link-all")) {
-    copyTabAsMarkdownLinkAll(tab);
-  }
-  // copy only selected tab as markdown link
-  else if (info.menuItemId.startsWith("copy-tab-as-markdown-link-selected")) {
-    copySelectedTabAsMarkdownLink(tab);
-  }
-  else if (info.menuItemId.startsWith("copy-tab-as-markdown-link")) {
-    copyTabAsMarkdownLink(tab);
-  }
-  // a settings toggle command
-  else if (info.menuItemId.startsWith("toggle-") || info.menuItemId.startsWith("tabtoggle-")) {
-    toggleSetting(info.menuItemId.split('-')[1]);
-  }
-});
+  // click handler for the context menus
+  browser.contextMenus.onClicked.addListener(function (info, tab) {
+    // one of the copy to clipboard commands
+    if (info.menuItemId.startsWith("copy-markdown")) {
+      copyMarkdownFromContext(info, tab);
+    }
+    else if (info.menuItemId == "download-markdown-alltabs" || info.menuItemId == "tab-download-markdown-alltabs") {
+      downloadMarkdownForAllTabs(info);
+    }
+    // one of the download commands
+    else if (info.menuItemId.startsWith("download-markdown")) {
+      downloadMarkdownFromContext(info, tab);
+    }
+    // copy tab as markdown link
+    else if (info.menuItemId.startsWith("copy-tab-as-markdown-link-all")) {
+      copyTabAsMarkdownLinkAll(tab);
+    }
+    // copy only selected tab as markdown link
+    else if (info.menuItemId.startsWith("copy-tab-as-markdown-link-selected")) {
+      copySelectedTabAsMarkdownLink(tab);
+    }
+    else if (info.menuItemId.startsWith("copy-tab-as-markdown-link")) {
+      copyTabAsMarkdownLink(tab);
+    }
+    // a settings toggle command
+    else if (info.menuItemId.startsWith("toggle-") || info.menuItemId.startsWith("tabtoggle-")) {
+      toggleSetting(info.menuItemId.split('-')[1]);
+    }
+  });
+}
 
 // this function toggles the specified option
 async function toggleSetting(setting, options = null) {
@@ -661,17 +779,27 @@ async function toggleSetting(setting, options = null) {
 
 // this function ensures the content script is loaded (and loads it if it isn't)
 async function ensureScripts(tabId) {
-  const results = await browser.tabs.executeScript(tabId, { code: "typeof getSelectionAndDom === 'function';" })
+  const results = await compatExecuteScript(tabId, {
+    func: () => typeof getSelectionAndDom === 'function'
+  })
   // The content script's last expression will be true if the function
   // has been defined. If this is not the case, then we need to run
   // pageScraper.js to define function getSelectionAndDom.
   if (!results || results[0] !== true) {
-    await browser.tabs.executeScript(tabId, {file: "/contentScript/contentScript.js"});
+    await compatExecuteScript(tabId, {file: "/contentScript/contentScript.js"});
   }
 }
 
 // get Readability article info from the dom passed in
 async function getArticleFromDom(domString) {
+  console.log('[background] getArticleFromDom start, domString length=' + (domString ? domString.length : 0));
+  if (!domString) {
+    throw new Error('Cannot parse empty DOM string');
+  }
+  if (typeof DOMParser === 'undefined') {
+    return runOffscreenTask('getArticleFromDom', { domString: domString });
+  }
+
   // parse the dom
   const parser = new DOMParser();
   const dom = parser.parseFromString(domString, "text/html");
@@ -743,6 +871,27 @@ async function getArticleFromDom(domString) {
     }
   });
 
+  // Handle Slate.js pm_code_preview code blocks
+  dom.body.querySelectorAll('div[data-origin="pm_code_preview"]')?.forEach(previewBlock => {
+    const codeLines = previewBlock.querySelectorAll('div[data-slate-type="code-line"]');
+    let codeText = '';
+
+    if (codeLines.length > 0) {
+      codeText = Array.from(codeLines)
+        .map(line => line.textContent)
+        .join('\n');
+    } else {
+      codeText = previewBlock.textContent || '';
+    }
+
+    const pre = dom.createElement('pre');
+    const code = dom.createElement('code');
+    code.textContent = codeText;
+    pre.appendChild(code);
+
+    previewBlock.parentNode.replaceChild(pre, previewBlock);
+  });
+
   dom.body.querySelectorAll('h1, h2, h3, h4, h5, h6')?.forEach(header => {
     // Readability.js will strip out headings from the dom if certain words appear in their className
     // See: https://github.com/mozilla/readability/issues/807  
@@ -757,7 +906,12 @@ async function getArticleFromDom(domString) {
   dom.documentElement.removeAttribute('class')
 
   // simplify the dom into an article
+  console.log('[background] Calling Readability.parse()...');
   const article = new Readability(dom).parse();
+  console.log('[background] Readability.parse() returned, article=' + (article ? 'ok, title=' + article.title : 'NULL'));
+  if (!article) {
+    throw new Error('Readability could not extract an article from the page DOM');
+  }
 
   // get the base uri from the dom and attach it as important article info
   article.baseURI = dom.baseURI;
@@ -800,7 +954,9 @@ async function getArticleFromDom(domString) {
 // `selection` is a bool indicating whether we should just get the selected text
 async function getArticleFromContent(tabId, selection = false) {
   // run the content script function to get the details
-  const results = await browser.tabs.executeScript(tabId, { code: "getSelectionAndDom()" });
+  const results = await compatExecuteScript(tabId, {
+    func: () => getSelectionAndDom()
+  });
 
   // make sure we actually got a valid result
   if (results && results[0] && results[0].dom) {
@@ -871,7 +1027,10 @@ async function copyTabAsMarkdownLink(tab) {
     await ensureScripts(tab.id);
     const article = await getArticleFromContent(tab.id);
     const title = await formatTitle(article);
-    await browser.tabs.executeScript(tab.id, { code: `copyToClipboard("[${title}](${article.baseURI})")` });
+    await compatExecuteScript(tab.id, {
+      func: text => copyToClipboard(text),
+      args: [`[${title}](${article.baseURI})`]
+    });
     // await navigator.clipboard.writeText(`[${title}](${article.baseURI})`);
   }
   catch (error) {
@@ -900,7 +1059,10 @@ async function copyTabAsMarkdownLinkAll(tab) {
     };
     
     const markdown = links.join(`\n`)
-    await browser.tabs.executeScript(tab.id, { code: `copyToClipboard(${JSON.stringify(markdown)})` });
+    await compatExecuteScript(tab.id, {
+      func: text => copyToClipboard(text),
+      args: [markdown]
+    });
 
   }
   catch (error) {
@@ -930,7 +1092,10 @@ async function copySelectedTabAsMarkdownLink(tab) {
     };
 
     const markdown = links.join(`\n`)
-    await browser.tabs.executeScript(tab.id, { code: `copyToClipboard(${JSON.stringify(markdown)})` });
+    await compatExecuteScript(tab.id, {
+      func: text => copyToClipboard(text),
+      args: [markdown]
+    });
 
   }
   catch (error) {
@@ -957,11 +1122,17 @@ async function copyMarkdownFromContext(info, tab) {
       const options = await getOptions();
       options.frontmatter = options.backmatter = '';
       const article = await getArticleFromContent(tab.id, false);
-      const { markdown } = turndown(`<a href="${info.linkUrl}">${info.linkText || info.selectionText}</a>`, { ...options, downloadImages: false }, article);
-      await browser.tabs.executeScript(tab.id, {code: `copyToClipboard(${JSON.stringify(markdown)})`});
+      const { markdown } = await turndownContent(`<a href="${info.linkUrl}">${info.linkText || info.selectionText}</a>`, { ...options, downloadImages: false }, article);
+      await compatExecuteScript(tab.id, {
+        func: text => copyToClipboard(text),
+        args: [markdown]
+      });
     }
     else if (info.menuItemId == "copy-markdown-image") {
-      await browser.tabs.executeScript(tab.id, {code: `copyToClipboard("![](${info.srcUrl})")`});
+      await compatExecuteScript(tab.id, {
+        func: text => copyToClipboard(text),
+        args: [`![](${info.srcUrl})`]
+      });
     }
     else if(info.menuItemId == "copy-markdown-obsidian") {
       const article = await getArticleFromContent(tab.id, info.menuItemId == "copy-markdown-obsidian");
@@ -970,7 +1141,10 @@ async function copyMarkdownFromContext(info, tab) {
       const obsidianVault = options.obsidianVault;
       const obsidianFolder = await formatObsidianFolder(article);
       const { markdown } = await convertArticleToMarkdown(article, downloadImages = false);
-      await browser.tabs.executeScript(tab.id, { code: `copyToClipboard(${JSON.stringify(markdown)})` });
+      await compatExecuteScript(tab.id, {
+        func: text => copyToClipboard(text),
+        args: [markdown]
+      });
       await chrome.tabs.update({url: "obsidian://advanced-uri?vault=" + obsidianVault + "&clipboard=true&mode=new&filepath=" + obsidianFolder + generateValidFileName(title)});
     }
     else if(info.menuItemId == "copy-markdown-obsall") {
@@ -980,13 +1154,19 @@ async function copyMarkdownFromContext(info, tab) {
       const obsidianVault = options.obsidianVault;
       const obsidianFolder = await formatObsidianFolder(article);
       const { markdown } = await convertArticleToMarkdown(article, downloadImages = false);
-      await browser.tabs.executeScript(tab.id, { code: `copyToClipboard(${JSON.stringify(markdown)})` });
+      await compatExecuteScript(tab.id, {
+        func: text => copyToClipboard(text),
+        args: [markdown]
+      });
       await browser.tabs.update({url: "obsidian://advanced-uri?vault=" + obsidianVault + "&clipboard=true&mode=new&filepath=" + obsidianFolder + generateValidFileName(title)});
     }
     else {
       const article = await getArticleFromContent(tab.id, info.menuItemId == "copy-markdown-selection");
       const { markdown } = await convertArticleToMarkdown(article, downloadImages = false);
-      await browser.tabs.executeScript(tab.id, { code: `copyToClipboard(${JSON.stringify(markdown)})` });
+      await compatExecuteScript(tab.id, {
+        func: text => copyToClipboard(text),
+        args: [markdown]
+      });
     }
   }
   catch (error) {

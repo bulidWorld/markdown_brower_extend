@@ -4,9 +4,21 @@ function notifyExtension() {
 }
 
 function getHTMLOfDocument() {
+    console.log('[contentScript] getHTMLOfDocument start');
+    if (!document.documentElement) {
+        throw new Error('Document element is not available');
+    }
+
+    if (!document.head) {
+        console.log('[contentScript] No head element, creating one');
+        let headEl = document.createElement('head');
+        document.documentElement.insertBefore(headEl, document.documentElement.firstChild);
+    }
+
     // make sure a title tag exists so that pageTitle is not empty and
     // a filename can be genarated.
     if (document.head.getElementsByTagName('title').length == 0) {
+        console.log('[contentScript] No title tag, creating one');
         let titleEl = document.createElement('title');
         // prepate a good default text (the text displayed in the window title)
         titleEl.innerText = document.title;
@@ -21,7 +33,9 @@ function getHTMLOfDocument() {
 
     if (baseEls.length > 0) {
         baseEl = baseEls[0];
+        console.log('[contentScript] Using existing base element, href=' + baseEl.getAttribute('href'));
     } else {
+        console.log('[contentScript] Creating base element');
         baseEl = document.createElement('base');
         document.head.append(baseEl);
     }
@@ -34,21 +48,38 @@ function getHTMLOfDocument() {
     let href = baseEl.getAttribute('href');
 
     if (!href || !href.startsWith(window.location.origin)) {
+        console.log('[contentScript] Fixing base href from "' + href + '" to "' + window.location.href + '"');
         baseEl.setAttribute('href', window.location.href);
     }
 
     // remove the hidden content from the page
-    removeHiddenNodes(document.body);
+    console.log('[contentScript] Calling removeHiddenNodes...');
+    if (document.body) {
+        removeHiddenNodes(document.body);
+    } else {
+        console.warn('[contentScript] No body element, skipping hidden node removal');
+    }
+    console.log('[contentScript] removeHiddenNodes done');
 
     // get the content of the page as a string
-    return document.documentElement.outerHTML;
+    var html = document.documentElement.outerHTML;
+    console.log('[contentScript] getHTMLOfDocument done, html length=' + html.length);
+    return html;
 }
 
 // code taken from here: https://www.reddit.com/r/javascript/comments/27bcao/anyone_have_a_method_for_finding_all_the_hidden/
 function removeHiddenNodes(root) {
+    console.log('[contentScript] removeHiddenNodes start, root nodeName=' + (root ? root.nodeName : 'null'));
+    if (!root) {
+        return root;
+    }
+
     let nodeIterator, node,i = 0;
 
     nodeIterator = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT, function(node) {
+      if (node === root) {
+        return NodeFilter.FILTER_SKIP;
+      }
       let nodeName = node.nodeName.toLowerCase();
       if (nodeName === "script" || nodeName === "style" || nodeName === "noscript" || nodeName === "math") {
         return NodeFilter.FILTER_REJECT;
@@ -60,6 +91,7 @@ function removeHiddenNodes(root) {
       if (computedStyle.getPropertyValue("visibility") === "hidden" || computedStyle.getPropertyValue("display") === "none") {
         return NodeFilter.FILTER_ACCEPT;
       }
+      return NodeFilter.FILTER_SKIP;
     });
 
     while ((node = nodeIterator.nextNode()) && ++i) {
@@ -67,6 +99,7 @@ function removeHiddenNodes(root) {
         node.parentNode.removeChild(node);
       }
     }
+    console.log('[contentScript] removeHiddenNodes done, removed ' + i + ' nodes');
     return root
   }
 
@@ -97,10 +130,45 @@ function getHTMLOfSelection() {
 }
 
 function getSelectionAndDom() {
-    return {
-        selection: getHTMLOfSelection(),
-        dom: getHTMLOfDocument()
+    console.log('[contentScript] getSelectionAndDom() called');
+    console.log('[contentScript] document.readyState=' + document.readyState);
+    console.log('[contentScript] document.documentElement exists=' + !!document.documentElement);
+    console.log('[contentScript] document.body exists=' + !!document.body);
+
+    var sel = '', dom = '', selError = null, domError = null;
+
+    try {
+        sel = getHTMLOfSelection();
+        console.log('[contentScript] getHTMLOfSelection returned, length=' + (sel ? sel.length : 0));
+    } catch(e) {
+        console.error('[contentScript] getHTMLOfSelection error:', e.message, e.stack);
+        selError = e.message;
+        sel = '';
     }
+
+    try {
+        dom = getHTMLOfDocument();
+        console.log('[contentScript] getHTMLOfDocument returned, length=' + (dom ? dom.length : 0));
+    } catch(e) {
+        console.error('[contentScript] getHTMLOfDocument error:', e.message, e.stack);
+        domError = e.message;
+        dom = '';
+    }
+
+    var result = {
+        selection: sel,
+        dom: dom,
+        _debug: {
+            readyState: document.readyState,
+            hasDocEl: !!document.documentElement,
+            hasBody: !!document.body,
+            selError: selError,
+            domError: domError,
+            url: location.href
+        }
+    };
+    console.log('[contentScript] getSelectionAndDom returning, domLength=' + result.dom.length + ', selLength=' + result.selection.length + ', errors=', {selError: selError, domError: domError});
+    return result;
 }
 
 // This function must be called in a visible page, such as a browserAction popup
@@ -164,7 +232,10 @@ function downloadImage(filename, url) {
 }
 
 (function loadPageContextScript(){
+    console.log('[contentScript] Loading pageContext.js...');
     var s = document.createElement('script');
     s.src = browser.runtime.getURL('contentScript/pageContext.js');
+    console.log('[contentScript] pageContext.js URL:', s.src);
     (document.head||document.documentElement).appendChild(s);
+    console.log('[contentScript] pageContext.js appended to DOM');
 })()
